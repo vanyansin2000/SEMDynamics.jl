@@ -1,5 +1,6 @@
 
 export cb_p2collision, cb_p1collision, cb_escape, cb_enter
+export cb_escape_cylinder, cb_enter_cylinder
 export cb_energy_zero, cb_xy_zero_cross, cb_y_zero_cross
 export cb_perilune, cb_apolune, cb_apse_p1, cb_apse_p2
 export Event , dynamic_events
@@ -274,6 +275,47 @@ function cb_enter(
     )
 end
 ##————————————————————————————————————————————————————————————————————————————————————
+
+"""Signed distance to the lunar cylinder side; ignores z (no end caps)."""
+function p2_cylinder_condition(u, t, integrator, scale)
+    _state_dimension(u) # Same planar/spatial/STM layouts as the sphere callbacks.
+    p = integrator.p
+    return hypot(u[1] - (1 - p.EMRot.μ), u[2]) - scale * p.EMRot.d2lim
+end
+
+"""
+    cb_escape_cylinder(events; scale=1.0, terminate=true, rootfind=true)
+
+Detect an inside-to-outside crossing, along the integration direction, of the
+Moon-centered cylinder side `hypot(x-(1-μ), y) = scale*d2lim`. The cylinder axis
+is the EM rotating z axis; there are no end caps or height limits. Records
+`:escape` without reversing physical velocity. Supports 4/6/20/42-state layouts.
+"""
+function cb_escape_cylinder(events::Vector{Event}; scale::Real=1.0,
+    terminate::Bool=true, rootfind::Bool=true, root_find::Bool=rootfind)
+    isfinite(scale) && scale > 0 || throw(ArgumentError("scale must be finite and positive."))
+    condition(u, t, integrator) = p2_cylinder_condition(u, t, integrator, scale)
+    affect! = integrator -> affect_p2_sphere!(integrator, events, :escape, terminate)
+    return ContinuousCallback(condition, affect!, nothing;
+        rootfind=root_find, save_positions=(false, true))
+end
+
+"""
+    cb_enter_cylinder(events; scale=1.0, terminate=true, rootfind=true)
+
+Detect an outside-to-inside crossing of the lunar cylinder side along the
+integration direction. Geometry and units match `cb_escape_cylinder`; records
+`:enter`. Pure motion in z cannot cross this unbounded lateral surface.
+"""
+function cb_enter_cylinder(events::Vector{Event}; scale::Real=1.0,
+    terminate::Bool=true, rootfind::Bool=true, root_find::Bool=rootfind)
+    isfinite(scale) && scale > 0 || throw(ArgumentError("scale must be finite and positive."))
+    condition(u, t, integrator) = p2_cylinder_condition(u, t, integrator, scale)
+    affect! = integrator -> affect_p2_sphere!(integrator, events, :enter, terminate)
+    return ContinuousCallback(condition, nothing, affect!;
+        rootfind=root_find, save_positions=(false, true))
+end
+
 # ε2 零交叉事件条件函数
 """返回相对第二主天体能量 `ε₂`，用于检测其零交叉。"""
 function energy_zero_condition(u, t, integrator)

@@ -93,3 +93,28 @@
     @test getproperty.(p2_events, :code) == [:perilune, :apolune]
     @test getproperty.(p2_events, :time) ≈ [pi, 2pi] atol=1e-10
 end
+
+
+@testset "lunar cylinder side crossings" begin
+    aux=Bcr4bp_Aux();R=.25aux.EMRot.d2lim;xm=1-aux.EMRot.μ
+    function cylinder_linear!(du,u,p,t)
+        du[1:3].=u[4:6];du[4:6].=0
+    end
+    for (callback,x,v,tf,code) in (
+        (cb_escape_cylinder,xm+.5R,.1,5.,:escape),
+        (cb_escape_cylinder,xm+.5R,-.1,-5.,:escape),
+        (cb_enter_cylinder,xm+1.5R,-.1,5.,:enter))
+        events=dynamic_events()
+        solve(ODEProblem(cylinder_linear!,[x,0.,R,v,0.,0.],(0.,tf),aux),Vern7();
+            callback=callback(events;scale=.25),abstol=1e-12,reltol=1e-12)
+        @test length(events)==1
+        @test only(events).code==code
+        @test hypot(only(events).state[1]-xm,only(events).state[2])≈R atol=1e-10
+    end
+    events=dynamic_events()
+    solve(ODEProblem(cylinder_linear!,[xm+.5R,0.,0.,0.,0.,.1],(0.,5.),aux),Vern7();
+        callback=cb_escape_cylinder(events;scale=.25),abstol=1e-12,reltol=1e-12)
+    @test isempty(events)
+    @test_throws ArgumentError cb_enter_cylinder(dynamic_events();scale=0.)
+    @test_throws ArgumentError cb_escape_cylinder(dynamic_events();scale=Inf)
+end
