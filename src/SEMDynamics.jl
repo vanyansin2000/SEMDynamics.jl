@@ -2,7 +2,7 @@
     SEMDynamics
 
 Earth--Moon CR3BP/BCR4BP dynamics, event detection, coordinate transforms,
-periodic-orbit generation, numerical utilities, and Makie visualization.
+periodic-orbit and manifold generation, numerical utilities, and Makie visualization.
 """
 module SEMDynamics
 

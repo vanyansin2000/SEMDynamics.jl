@@ -12,13 +12,31 @@ using DifferentialEquations
 using LinearAlgebra
 using StaticArrays
 using ForwardDiff
+using TaylorIntegration
 
 export cr3bp_eqm!
 export bcr4bp_eqm!
+export select_dynamics
 
 export ode_params , integration
 
 include("dynamic_parameters.jl") 
+
+"""物理空间维数；20/42 维状态在位置和速度之后附带 STM。"""
+@inline function _state_dimension(u::AbstractVector)
+    length(u) in (4, 20) && return 2
+    length(u) in (6, 42) && return 3
+    throw(ArgumentError("仅支持长度为 4、6、20 或 42 的状态，得到 $(length(u))"))
+end
+
+"""提取位置和速度，跳过可能附加的 STM。"""
+@inline _physical_state(u::AbstractVector) = view(u, 1:(2 * _state_dimension(u)))
+
+"""返回三维位置，平面状态的 z 坐标为零。"""
+@inline function _position3(u::AbstractVector)
+    z = _state_dimension(u) == 3 ? u[3] : zero(u[1])
+    return (u[1], u[2], z)
+end
 
 """
     ode_params(dynamics, dynamicsargs, aux)
@@ -54,7 +72,7 @@ ode_params(dynamics) = ode_params(dynamics ,(;abstol = 1e-12 , reltol = 1e-12) ,
                 odeargs=parameters.dynamicsargs, interp_num=200, return_solution=false)
         -> (final_state, times, states)
 
-使用 `Vern7` 积分 `parameters.dynamics`，并对稠密解进行等时间间隔采样。
+使用 `Vern7` 积分 `parameters.dynamics`，并在指定积分区间上等间隔采样。
 
 # Arguments
 - `x0`: 初始状态向量。
@@ -63,8 +81,10 @@ ode_params(dynamics) = ode_params(dynamics ,(;abstol = 1e-12 , reltol = 1e-12) ,
 
 # Keywords
 - `cb=nothing`: DifferentialEquations 回调或 `CallbackSet`。
-- `odeargs=parameters.dynamicsargs`: 覆盖默认的 `solve` 关键字。
-- `interp_num=200`: 输出采样点数量，必须为正整数。
+- `odeargs=parameters.dynamicsargs`: 覆盖默认的 `solve` 关键字。三元组模式自行设置
+  保存时间并保留两个端点，`save_idxs` 可选择状态分量。原始解模式可自定义保存方式。
+- `interp_num=200`: 输出采样点数量，必须为正整数。至少两个点时包含 `t0` 和 `tf`；
+  一个点时仅采样 `t0`，`final_state` 仍为 `tf` 处的状态。
 - `return_solution=false`: 为 `true` 时直接返回原始 `ODESolution`（包括终止或失败），
   可检查 `sol.retcode`、`sol.t[end]` 和事件容器；不执行等间隔采样。
 
@@ -85,18 +105,21 @@ function integration(
     interp_num > 0 || throw(ArgumentError("interp_num must be positive."))
     solve_kwargs = isnothing(odeargs) ? NamedTuple() : odeargs
 
-    prob = ODEProblem(p.dynamics , x₀ ,   tspan  , p.aux )
-    sol = solve(prob, Vern7(); callback=cb, solve_kwargs...)
-    return_solution && return sol
-    # 默认拒绝 Terminated，避免打靶流程把碰撞终止误当作可行传播。
-    if sol.retcode ≠ ReturnCode.Success
-        return nothing, nothing , nothing
+    prob = ODEProblem(p.dynamics, x₀, tspan, p.aux)
+    if return_solution
+        return solve(prob, Vern7(); callback=cb, solve_kwargs...)
     end
 
-    tt = range(sol.t[1], sol.t[end]; length=interp_num)
-    uu = sol(tt).u
+    t0, tf = prob.tspan
+    times = range(t0, interp_num == 1 ? t0 : tf; length=interp_num)
+    sol = solve(prob, Vern7(); callback=cb, solve_kwargs...,
+                saveat=times, save_on=true, save_start=true, save_end=true,
+                save_everystep=false, dense=false, calck=true)
+    if sol.retcode != ReturnCode.Success || last(sol.t) != tf
+        return nothing, nothing, nothing
+    end
 
-    return sol.u[end] , tt , uu
+    return last(sol.u), times, sol(times).u
 end
 
 
@@ -116,61 +139,88 @@ CR3BP 运动方程的维度分发入口，支持 4 维平面状态、6 维空间
 """
 function cr3bp_eqm! end
 
-"""根据状态长度调用对应的二维、三维或状态转移矩阵 CR3BP 方程。"""
 function cr3bp_eqm!(du::AbstractArray, u::AbstractArray, p, t)
-    n = length(u)
-    if n == 4
-        return cr3bp_eqm2D!(du, u, p, t)
-    elseif n == 6
-        return cr3bp_eqm3D!(du, u, p, t)
-    elseif n == 20 
-        return cr3bp_stm2D!(du, u, p, t)
-    elseif n == 42 
-        return cr3bp_stm3D!(du, u, p, t)
-    else
-        error("不支持的状态维度: $n")
-    end
+    rhs = select_dynamics(cr3bp_eqm!, length(u))
+    return rhs(du, u, p, t)
 end
 
-"""计算旋转坐标系中四维平面 CR3BP 状态 `[x, y, vx, vy]` 的导数。"""
-function cr3bp_eqm2D!(du, u, p, t)  
-    μ = p.EMRot.μ
+"""
+    select_dynamics(model, n::Integer)
 
-    x , y , vx , vy  = u 
+Return the in-place equations for `cr3bp_eqm!` or `bcr4bp_eqm!` with state
+length `n`. Pass the returned function directly to `taylorinteg` to use the
+generated Taylor recurrences for planar (4) or spatial (6) states.
+Lengths 20 and 42 select the ordinary state and STM equations.
 
-    r1sq = (x + μ)^2 + y^2
-    r2sq = (x + μ - 1)^2 + y^2
-    r1_3pow = r1sq * sqrt(r1sq)
-    r2_3pow = r2sq * sqrt(r2sq)
-    
-    du[1] =  vx  
-    du[2] =  vy  
-    du[3] =  x + 2*vy - (1 - μ) * (x + μ) / r1_3pow - μ*(x + μ - 1) / r2_3pow  
-    du[4] =  y - 2*vx - (1 - μ) * y / r1_3pow - μ * y / r2_3pow  
-    
-    return nothing  
-end 
+# Examples
+```julia
+rhs = select_dynamics(bcr4bp_eqm!, length(u0))
+sol = taylorinteg(rhs, u0, epochs, 20, 1e-17, Bcr4bp_Aux())
+```
+"""
+@inline function select_dynamics(::typeof(cr3bp_eqm!), n::Integer)
+    n == 4  && return cr3bp_eqm2D!
+    n == 6  && return cr3bp_eqm3D!
+    n == 20 && return cr3bp_stm2D!
+    n == 42 && return cr3bp_stm3D!
+    error("不支持的状态维度: $n")
+end
 
-"""计算旋转坐标系中六维空间 CR3BP 状态的导数。"""
-function cr3bp_eqm3D!(du, u, p, t)  
-    μ = p.EMRot.μ
+"""Evaluate the planar CR3BP equations for `[x, y, vx, vy]` in the rotating frame."""
+function cr3bp_eqm2D! end
 
-    x , y , z , vx , vy , vz  = u 
+@taylorize function cr3bp_eqm2D!(du, u, p, t)
+    local μ = p.EMRot.μ
+    local μ1 = 1 - μ
+    x = u[1]
+    y = u[2]
+    vx = u[3]
+    vy = u[4]
 
-    r1sq = (x + μ)^2 + y^2 + z^2
-    r2sq = (x + μ - 1)^2 + y^2 + z^2
-    r1_3pow = r1sq * sqrt(r1sq)
-    r2_3pow = r2sq * sqrt(r2sq)
-    
-    du[1] =  vx  
-    du[2] =  vy  
-    du[3] =  vz  
-    du[4] =  x + 2*vy - (1 - μ) * (x + μ) / r1_3pow - μ*(x + μ - 1) / r2_3pow  
-    du[5] =  y - 2*vx - (1 - μ) * y / r1_3pow - μ * y / r2_3pow  
-    du[6] =  -(1 - μ) * z / r1_3pow - μ * z / r2_3pow  
-    
-    return nothing  
-end  
+    dx1 = x + μ
+    dx2 = dx1 - 1
+    r1sq = dx1^2 + y^2
+    r2sq = dx2^2 + y^2
+    g1 = μ1 / (r1sq * sqrt(r1sq))
+    g2 = μ / (r2sq * sqrt(r2sq))
+
+    du[1] = vx
+    du[2] = vy
+    du[3] = x + 2*vy - g1*dx1 - g2*dx2
+    du[4] = y - 2*vx - (g1 + g2)*y
+    return nothing
+end
+
+"""Evaluate the spatial CR3BP equations for `[x, y, z, vx, vy, vz]` in the rotating frame."""
+function cr3bp_eqm3D! end
+
+@taylorize function cr3bp_eqm3D!(du, u, p, t)
+    local μ = p.EMRot.μ
+    local μ1 = 1 - μ
+    x = u[1]
+    y = u[2]
+    z = u[3]
+    vx = u[4]
+    vy = u[5]
+    vz = u[6]
+
+    dx1 = x + μ
+    dx2 = dx1 - 1
+    yz2 = y^2 + z^2
+    r1sq = dx1^2 + yz2
+    r2sq = dx2^2 + yz2
+    g1 = μ1 / (r1sq * sqrt(r1sq))
+    g2 = μ / (r2sq * sqrt(r2sq))
+    g12 = g1 + g2
+
+    du[1] = vx
+    du[2] = vy
+    du[3] = vz
+    du[4] = x + 2*vy - g1*dx1 - g2*dx2
+    du[5] = y - 2*vx - g12*y
+    du[6] = -g12*z
+    return nothing
+end
 
 """
     cr3bp_stm2D!(du, u, p, t)
@@ -289,16 +339,16 @@ end
 返回 `nothing`，结果原位写入 `du`；不支持的状态长度抛出 `ArgumentError`。
 """
 function bcr4bp_eqm!(du, u, p, t)
-    n = length(u)
-    if n == 4
-        return bcr4bp_eqm2D!(du, u, p, t)
-    elseif n == 6
-        return bcr4bp_eqm3D!(du, u, p, t)
-    elseif n == 20
-        return bcr4bp_stm2D!(du, u, p, t)
-    elseif n == 42
-        return bcr4bp_stm3D!(du, u, p, t)
-    end
+    rhs = select_dynamics(bcr4bp_eqm!, length(u))
+    return rhs(du, u, p, t)
+end
+
+"""Select the planar, spatial or STM equations for a BCR4BP state of length `n`."""
+@inline function select_dynamics(::typeof(bcr4bp_eqm!), n::Integer)
+    n == 4  && return bcr4bp_eqm2D!
+    n == 6  && return bcr4bp_eqm3D!
+    n == 20 && return bcr4bp_stm2D!
+    n == 42 && return bcr4bp_stm3D!
     throw(ArgumentError("BCR4BP 仅支持长度为 4、6、20 或 42 的状态，得到 $n"))
 end
 
@@ -340,19 +390,84 @@ function _bcr4bp_terms(x, y, z, p, t)
     return (; gx, gy, gz, Uxx, Uyy, Uzz, Uxy, Uxz, Uyz)
 end
 
-"""计算四维平面 BCR4BP 状态 `[x, y, vx, vy]` 的导数。"""
-function bcr4bp_eqm2D!(du, u, p, t)
-    x, y, vx, vy = view(u, 1:4)
-    terms = _bcr4bp_terms(x, y, zero(x), p, t)
-    du .= (vx, vy, terms.gx + 2vy, terms.gy - 2vx)
+"""Evaluate the planar BCR4BP equations for `[x, y, vx, vy]` at absolute time `t`."""
+function bcr4bp_eqm2D! end
+
+@taylorize function bcr4bp_eqm2D!(du, u, p, t)
+    local μ = p.EMRot.μ
+    local μ1 = 1 - μ
+    local μs = p.EMRot.mus
+    local a = p.EMRot.as
+    local ωs = p.EMRot.ws
+    local indirect = μs / a^3
+    x = u[1]
+    y = u[2]
+    vx = u[3]
+    vy = u[4]
+
+    # Lift the time series to the state's coefficient type for nested DA jets.
+    θs = ωs * (t + zero(x))
+    xs = a * cos(θs)
+    ys = a * sin(θs)
+    dx1 = x + μ
+    dx2 = dx1 - 1
+    dxs = x - xs
+    dys = y - ys
+    r1sq = dx1^2 + y^2
+    r2sq = dx2^2 + y^2
+    rssq = dxs^2 + dys^2
+    g1 = μ1 / (r1sq * sqrt(r1sq))
+    g2 = μ / (r2sq * sqrt(r2sq))
+    gs = μs / (rssq * sqrt(rssq))
+
+    du[1] = vx
+    du[2] = vy
+    du[3] = x + 2*vy - g1*dx1 - g2*dx2 - gs*dxs - indirect*xs
+    du[4] = y - 2*vx - (g1 + g2)*y - gs*dys - indirect*ys
     return nothing
 end
 
-"""计算六维空间 BCR4BP 状态 `[x, y, z, vx, vy, vz]` 的导数。"""
-function bcr4bp_eqm3D!(du, u, p, t)
-    x, y, z, vx, vy, vz = view(u, 1:6)
-    terms = _bcr4bp_terms(x, y, z, p, t)
-    du .= (vx, vy, vz, terms.gx + 2vy, terms.gy - 2vx, terms.gz)
+"""Evaluate the spatial BCR4BP equations for `[x, y, z, vx, vy, vz]` at absolute time `t`."""
+function bcr4bp_eqm3D! end
+
+@taylorize function bcr4bp_eqm3D!(du, u, p, t)
+    local μ = p.EMRot.μ
+    local μ1 = 1 - μ
+    local μs = p.EMRot.mus
+    local a = p.EMRot.as
+    local ωs = p.EMRot.ws
+    local indirect = μs / a^3
+    x = u[1]
+    y = u[2]
+    z = u[3]
+    vx = u[4]
+    vy = u[5]
+    vz = u[6]
+
+    # Keep the solar phase tied to absolute time, including its Taylor coefficients.
+    θs = ωs * (t + zero(x))
+    xs = a * cos(θs)
+    ys = a * sin(θs)
+    dx1 = x + μ
+    dx2 = dx1 - 1
+    dxs = x - xs
+    dys = y - ys
+    yz2 = y^2 + z^2
+    r1sq = dx1^2 + yz2
+    r2sq = dx2^2 + yz2
+    rsxy2 = dxs^2 + dys^2
+    rssq = rsxy2 + z^2
+    g1 = μ1 / (r1sq * sqrt(r1sq))
+    g2 = μ / (r2sq * sqrt(r2sq))
+    gs = μs / (rssq * sqrt(rssq))
+    g12 = g1 + g2
+
+    du[1] = vx
+    du[2] = vy
+    du[3] = vz
+    du[4] = x + 2*vy - g1*dx1 - g2*dx2 - gs*dxs - indirect*xs
+    du[5] = y - 2*vx - g12*y - gs*dys - indirect*ys
+    du[6] = -(g12 + gs)*z
     return nothing
 end
 

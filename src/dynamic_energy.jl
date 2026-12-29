@@ -19,8 +19,8 @@ export solve_L1_L2_x
 """
 @inline function compute_ε2(u , t , μ)
 
-    dimension = _state_dimension(u)
-    state = view(u, 1:2dimension)
+    state = _physical_state(u)
+    dimension = length(state) ÷ 2
     u_inertial = cr3bp_rotating_to_inertial(μ, t, state; center=:p2)
     r2 = norm(view(u_inertial, 1:dimension))
     v2_pow_2 = sum(abs2, view(u_inertial, dimension+1:2dimension))
@@ -44,8 +44,7 @@ end
 返回标量 `dε₂/dt`。
 """
 @inline function compute_ε2_dot(u, t, μ, p; dynamics=cr3bp_eqm!)
-    dimension = _state_dimension(u)
-    state = collect(view(u, 1:2dimension))
+    state = collect(_physical_state(u))
     du = similar(state)
     dynamics(du, state, p, t)
     # 旋转变换不改变 r、v 的范数，因此 ε₂ 没有显式时间项。

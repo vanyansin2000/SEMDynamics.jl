@@ -43,13 +43,6 @@ end
 
 Base.showerror(io::IO, error::ODESolveFailedError) = print(io, error.msg)
 
-"""返回状态的物理空间维数，并兼容包含 STM 的 20/42 维扩展状态。"""
-@inline function _state_dimension(u::AbstractVector)
-    length(u) in (4, 20) && return 2
-    length(u) in (6, 42) && return 3
-    throw(ArgumentError("仅支持长度为 4、6、20 或 42 的状态，得到 $(length(u))"))
-end
-
 """
     state_from_r1_r2(u, μ) -> (r1, r2)
 
@@ -57,9 +50,7 @@ end
 42）；STM 扩展部分会被自动忽略。
 """
 @inline function state_from_r1_r2(u::AbstractVector{<:Real} , μ)
-    dimension = _state_dimension(u)
-    x, y = u[1], u[2]
-    z = dimension == 3 ? u[3] : zero(x)
+    x, y, z = _position3(u)
     return sqrt((x + μ)^2 + y^2 + z^2), sqrt((x + μ - 1)^2 + y^2 + z^2)
 end
 

@@ -3,9 +3,11 @@ using SEMDynamics
 using CairoMakie
 using DifferentialEquations
 using LinearAlgebra
+import TaylorIntegration as TI
 
 include("visualization.jl")
 include("periodic_orbits.jl")
+include("manifolds.jl")
 include("dynamic_events.jl")
 include("usability.jl")
 
@@ -71,6 +73,24 @@ include("usability.jl")
         @test_throws ArgumentError bcr4bp_eqm!(zeros(5), zeros(5), aux, 0.0)
     end
 
+    @testset "Taylor propagation" begin
+        aux = Bcr4bp_Aux()
+        epochs = [0.37, 0.25]
+        δ, = TI.variables(TI.JetSpace(order=2, variables=[:offset]))
+        for model in (cr3bp_eqm!, bcr4bp_eqm!),
+            u in ([0.8, 0.1, 0.02, -0.03], [0.8, 0.1, 0.07, 0.02, -0.03, 0.04])
+            rhs = select_dynamics(model, length(u))
+            initial = u .+ zero(δ)
+            initial[1] += 0.001δ
+            # A silent fallback would give correct values but lose the generated recurrence.
+            cache = TI.init_cache(Val(false), epochs, initial, 100, 16, rhs, aux)
+            @test cache.parse_eqs
+            sol = TI.taylorinteg(rhs, initial, epochs, 16, 1e-16, aux)
+            ref = TI.taylorinteg(model, initial, epochs, 16, 1e-16, aux; parse_eqs=false)
+            @test TI.evaluate.(sol.x, Ref([0.5])) ≈ TI.evaluate.(ref.x, Ref([0.5])) atol=1e-13
+        end
+    end
+
     @testset "coordinate transformations" begin
         μ = Bcr4bp_Aux().EMRot.μ
         state = [0.2, -0.1, 0.03, 0.04]
@@ -82,6 +102,32 @@ include("usability.jl")
             @test recovered ≈ state atol=1e-14
         end
         @test_throws ArgumentError cr3bp_inertial_to_rotating(μ, time, state; center=:sun)
+    end
+
+    @testset "BCR4BP rotating frames" begin
+        aux = Bcr4bp_Aux()
+        t_em = 0.37
+        θs = t_em * aux.EMRot.ws
+        s, c = sincos(θs)
+        C = [-c -s 0; s -c 0; 0 0 1]
+        dC = aux.EMRot.ws * [s -c 0; c s 0; 0 0 0]
+        l = aux.dim.EMRot_l / aux.dim.SB1Rot_l
+        v = aux.dim.EMRot_v / aux.dim.SB1Rot_v
+        transform = [l*C zeros(3, 3); v*dC v*C]
+        offset = [1 - aux.SB1Rot.μ, 0, 0, 0, 0, 0]
+        spatial = [0.2, -0.1, 0.3, 0.03, 0.04, -0.05]
+        expected = transform * spatial + offset
+
+        for indices in ([1, 2, 4, 5], 1:6)
+            t_sb1, state_sb1 = bcr4bp_emrot_to_sb1rot(t_em, spatial[indices], aux)
+            @test t_sb1 ≈ (π - θs) / aux.SB1Rot.wm
+            @test state_sb1 ≈ expected[indices] atol=1e-14
+            recovered_t, recovered = bcr4bp_sb1rot_to_emrot(t_sb1, state_sb1, aux)
+            @test recovered_t ≈ t_em atol=1e-14
+            @test recovered ≈ spatial[indices] atol=1e-12
+        end
+        @test_throws ArgumentError bcr4bp_emrot_to_sb1rot(t_em, zeros(5))
+        @test_throws ArgumentError bcr4bp_sb1rot_to_emrot(0.0, zeros(20))
     end
 
     @testset "energy and equilibrium points" begin

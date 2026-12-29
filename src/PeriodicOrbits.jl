@@ -1,4 +1,4 @@
-"""Differential correction, continuation, storage, and plotting of CR3BP periodic orbits."""
+"""Differential correction, continuation, manifolds, and plotting of CR3BP periodic orbits."""
 module PeriodicOrbits
 
 using CairoMakie
@@ -10,7 +10,7 @@ using ..Dynamics
 
 export AbstractPeriodicOrbit, PeriodicOrbit
 export generate_DRO, generate_halo, generate_nrho_9_2
-export orbit_shooting, plotPO!
+export orbit_shooting, solve_shooting_residual, plotPO!
 
 const DEFAULT_INTEGRATION_TOLERANCE = 1e-12
 const DEFAULT_SHOOTING_TOLERANCE = 1e-10
@@ -70,7 +70,7 @@ abstract type AbstractPeriodicOrbit end
 一个已经由打靶修正的周期轨道。
 
 # Fields
-- `x0::Vector{Float64}`: 旋转坐标系中的六维对称面初值。
+- `x0::Vector{Float64}`: 旋转坐标系中的四维平面或六维空间初值。本包轨道族生成器返回六维对称面初值。
 - `C::Float64`: 初值对应的 Jacobi 常数。
 - `P::Float64`: 无量纲完整周期。
 - `f`: 用于传播轨道的原位动力学函数。
@@ -143,14 +143,12 @@ function make_periodic_orbit(
 end
 
 """
-    orbit_shooting(residual!, initial_guess, parameters; tol=1e-10)
+    solve_shooting_residual(residual!, initial_guess, parameters; tol=1e-10)
         -> Vector{Float64}
 
-通用的非线性打靶求根接口。`residual!` 应遵循 SciML 的
-`residual!(residual, unknowns, parameters)` 约定；本函数只负责构造并求解
-`NonlinearProblem`。未来的轨道族可以复用该接口，并替换自己的残差和参数化。
-
-若 Newton 迭代未收敛，将抛出错误而不是返回未经修正的“初值”。
+使用 Newton 迭代求解自定义打靶方程。每次迭代调用
+`residual!(residual, unknowns, parameters)`，直至残差收敛。参数可以是标量。
+迭代未收敛时抛出异常。
 
 # Arguments
 - `residual!`: SciML 原位残差 `residual!(residual, unknowns, parameters)`。
@@ -160,7 +158,7 @@ end
 # Returns
 返回 Newton 修正后的未知量向量。
 """
-function orbit_shooting(
+function solve_shooting_residual(
     residual!::Function,
     initial_guess::AbstractVector{<:Real},
     parameters;
@@ -172,6 +170,21 @@ function orbit_shooting(
         "打靶未收敛（残差范数=$(norm(solution.resid))）。请提供更接近目标轨道的 seed，或减小 continuation_step。",
     )
     return Float64.(solution.u)
+end
+
+"""
+    orbit_shooting(residual!, initial_guess, parameters; tol=1e-10)
+
+兼容接受非 `Real` 参数的旧残差求根调用。第三个位置参数为 `Real` 时按轨道周期处理。
+自定义残差可统一使用 [`solve_shooting_residual`](@ref)，包括参数为实数的情形。
+"""
+function orbit_shooting(
+    residual!::Function,
+    initial_guess::AbstractVector{<:Real},
+    parameters;
+    tol::Real=DEFAULT_SHOOTING_TOLERANCE,
+)
+    return solve_shooting_residual(residual!, initial_guess, parameters; tol)
 end
 
 const SYMMETRY_RESIDUAL_INDICES = (2, 4, 6)
@@ -259,7 +272,7 @@ function _shoot_symmetric_orbit(
         tol=Float64(tol),
         integration_tol=Float64(DEFAULT_INTEGRATION_TOLERANCE),
     )
-    corrected = orbit_shooting(
+    corrected = solve_shooting_residual(
         _symmetric_half_period_residual!,
         _unknowns_from_state(seed_state),
         parameters;
@@ -534,20 +547,37 @@ function generate_DRO(
     return make_periodic_orbit(cr3bp_eqm!, x0, P)
 end
 
+function _sample_positions(sol, samples)
+    times = range(first(sol.t), last(sol.t); length=samples)
+    return map(Dynamics._position3, sol(times).u)
+end
+
+function _plot_trajectories!(ax, solutions, samples, dimension; kwargs...)
+    point_count = (samples + 1) * length(solutions)
+    coordinates = ntuple(_ -> sizehint!(Float64[], point_count), dimension)
+    for sol in solutions
+        positions = _sample_positions(sol, samples)
+        for (i, values) in enumerate(coordinates)
+            append!(values, (position[i] for position in positions))
+            push!(values, NaN)
+        end
+    end
+    return lines!(ax, coordinates...; kwargs...)
+end
+
 """
     plotPO!(ax, orbit; kwargs...) -> Lines
 
-在 Makie 轴 `ax` 上绘制单条周期轨道的三维坐标曲线。额外关键字参数将传给
+在 Makie 轴 `ax` 上绘制单条周期轨道的位置，平面状态取 z=0。额外关键字参数将传给
 `lines!`，例如 `color` 或 `linewidth`。
 
 # Returns
 返回 Makie `Lines` 图元。
 """
 function plotPO!(ax, orbit::AbstractPeriodicOrbit; kwargs...)
-    times = range(orbit.sol.t[1], orbit.sol.t[end]; length=2000)
-    states = orbit.sol(times).u
-    orb = lines!(ax, getindex.(states, 1), getindex.(states, 2), getindex.(states, 3); kwargs...)
-    return orb
+    positions = _sample_positions(orbit.sol, 2000)
+    return lines!(ax, getindex.(positions, 1), getindex.(positions, 2),
+                  getindex.(positions, 3); kwargs...)
 end
 
 """
@@ -560,19 +590,9 @@ end
 返回包含全部轨道的单个 Makie `Lines` 图元。
 """
 function plotPO!(ax, orbits::AbstractVector{<:AbstractPeriodicOrbit}; kwargs...)
-    xs, ys, zs = Float64[], Float64[], Float64[]
-    sizehint!(xs, 1001 * length(orbits))
-    sizehint!(ys, 1001 * length(orbits))
-    sizehint!(zs, 1001 * length(orbits))
-    for orbit in orbits
-        times = range(orbit.sol.t[1], orbit.sol.t[end]; length=1000)
-        states = orbit.sol(times).u
-        append!(xs, getindex.(states, 1)); push!(xs, NaN)
-        append!(ys, getindex.(states, 2)); push!(ys, NaN)
-        append!(zs, getindex.(states, 3)); push!(zs, NaN)
-    end
-    orb = lines!(ax, xs, ys, zs; kwargs...)
-    return orb
+    return _plot_trajectories!(ax, (orbit.sol for orbit in orbits), 1000, 3; kwargs...)
 end
+
+include("manifolds.jl")
 
 end # module PeriodicOrbits

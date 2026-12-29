@@ -2,6 +2,8 @@
 
 export Bcr4bp_Aux  
 
+const _SURFACE_RADII_KM = (p1=6378.0, p2=1737.4)
+
 """
     Bcr4bp_Aux() -> NamedTuple
 
@@ -11,9 +13,10 @@ export Bcr4bp_Aux
 # Returns
 返回包含以下三个命名元组的参数对象：
 
-- `dim`: 量纲引力参数、主天体半径以及地月/日—地月质心长度、速度和时间单位。
+- `dim`: 量纲引力参数、天体表面半径 `surface_radii`（`p1`、`p2`，单位 km）、
+  碰撞判定半径 `r_p1`、`r_p2`，以及地月/日—地月质心长度、速度和时间单位。
 - `EMRot`: 地月旋转系中的质量比 `μ`、太阳参数、太阳角速度、作用球半径
-  `d2lim` 和无量纲主天体半径。
+  `d2lim` 和无量纲碰撞判定半径。
 - `SB1Rot`: 日—地月质心旋转系中的归一化参数。
 
 所有动力学方程和事件回调均可直接使用该返回值作为 ODE 参数 `p`。
@@ -56,7 +59,7 @@ function Bcr4bp_Aux()
         v_SB1 = l_SB1 / t_SB1  
 
 
-        r_p1    = 6378.0 
+        r_p1    = _SURFACE_RADII_KM.p1
         r_p2    = 1937.4
 
         dim = (  
@@ -73,6 +76,7 @@ function Bcr4bp_Aux()
             SB1Rot_l = l_SB1,
             SB1Rot_v = v_SB1,  
             SB1Rot_t = t_SB1,  
+            surface_radii = _SURFACE_RADII_KM,
         )  
     
         ## ------------------------- EMRot Normalization -------------------------  

@@ -12,20 +12,24 @@ the circular restricted three-body problem (CR3BP) and the Earth--Moon
 bicircular restricted four-body problem (BCR4BP), together with state
 transition-matrix propagation, event callbacks, coordinate transformations,
 trajectory plotting, and differential correction of planar distant retrograde
-orbits (DROs) and spatial halo orbits.
+orbits (DROs) and spatial halo orbits, plus their stable and unstable manifolds.
 
 Unless stated otherwise, states are expressed in the nondimensional rotating
 frame and times and periods are nondimensional.
 
 ## Installation
 
-After the package has been registered, install it from the Julia General
-registry:
+Version 0.2.1 includes Taylor propagation and manifold support. To install
+the committed version from a sibling checkout, run the following in the
+consuming Julia project.
 
 ```julia
 using Pkg
-Pkg.add("SEMDynamics")
+rev = readchomp(`git -C ../SEMDynamics.jl rev-parse HEAD`)
+Pkg.add(url="../SEMDynamics.jl", rev=rev)
 ```
+
+`Pkg.add("SEMDynamics")` selects a version published in General.
 
 SEMDynamics requires Julia 1.12 or later.
 
@@ -106,10 +110,19 @@ Halo and DRO differential correction use the same unknowns `[x, z, vy]`, the
 same half-period conditions `[y, vx, vz] = 0`, and a default shooting tolerance
 of `1e-10`. Halo period continuation defaults to a step of `0.005`.
 
-The lower-level `orbit_shooting(dynamics, state_guess, P)` interface accepts a
-complete six-state and returns the corrected symmetry-plane state. The generic
-`orbit_shooting(residual!, initial_guess, parameters)` overload remains
-available for custom corrections.
+`orbit_shooting(dynamics!, state_guess, P)` corrects a six-state symmetry-plane
+crossing at a fixed period `P` and accepts custom dynamics. For custom shooting
+equations, use `solve_shooting_residual(residual!, initial_guess, parameters)`.
+It passes `parameters` directly to the residual, including scalar values.
+
+```julia
+residual!(r, u, target) = (r[1] = u[1] - target)
+corrected = solve_shooting_residual(residual!, [0.0], 2.0)  # [2.0]
+```
+
+The legacy `orbit_shooting(residual!, initial_guess, parameters)` call still
+works for parameters outside `Real`. A real third positional argument to
+`orbit_shooting` always denotes an orbit period.
 
 ### Detect events
 
@@ -156,6 +169,48 @@ plotPO!(axis, orbit; color=:crimson, linewidth=2)
 display(figure)
 ```
 
+### Compute and plot invariant manifolds
+
+`compute_manifold` returns a `Manifold` containing dense ODE solutions in
+`manifold.trajectories`. It transports a real hyperbolic eigenvector of the
+one-period STM along the orbit, perturbs each sampled state, and propagates
+stable branches backward or unstable branches forward in time.
+
+```julia
+using SEMDynamics, CairoMakie
+
+orbit = generate_halo(branch=:northern, lp=:L1)
+unstable = compute_manifold(orbit; kind=:unstable, n=30, duration=5.0)
+stable = compute_manifold(orbit; kind=:stable, n=30, duration=5.0)
+# A corrected four- or six-state vector requires its full orbit period.
+from_state = compute_manifold(orbit.x0, orbit.P; n=10, duration=1.0)
+
+figure = Figure()
+ax = Axis3(figure[1, 1])
+plotPO!(ax, orbit; color=:black)
+lines!(ax, unstable; color=:crimson)
+lines!(ax, stable; color=:royalblue)
+display(figure)
+```
+
+`branch=:both` generates both sides at each of the `n` phases; use
+`:positive` or `:negative` for one side. `ε=1e-6` specifies the perturbation
+norm in the full nondimensional state space. Seeds use a first-order local
+approximation; reduce `ε` to check sensitivity. If several real hyperbolic
+directions exist, only the strongest stable or unstable direction is used.
+An orbit with no requested real hyperbolic direction raises `ArgumentError`.
+`eigen_tol=1e-4` excludes multipliers near the unit circle, including numerical
+splitting of neutral multipliers; adjust it when studying weak hyperbolicity.
+Vector input must already close after `P`; it is not corrected automatically.
+Custom `dynamics` must support states augmented with an STM.
+
+`lines!` draws an x-y projection on `Axis`, or x-y-z on `Axis3` (z=0 for
+planar states), with `NaN` separators between trajectories. Plotting options
+pass through to Makie; `samples=1000` controls points per trajectory.
+Integration tolerances default to `1e-12`. The `cb` keyword applies callbacks
+to manifold trajectories and retains trajectories terminated by a callback;
+solver failures raise `ODESolveFailedError`.
+
 ## State conventions
 
 | Model | State | State with STM |
@@ -176,7 +231,10 @@ For the CR3BP, `compute_jacobi` evaluates the Jacobi constant.
 | `generate_DRO(P=...)` | Generates a differentially corrected planar CR3BP DRO. |
 | `generate_halo(branch=..., lp=...)` | Generates northern or southern L1/L2 CR3BP halo orbits. |
 | `generate_nrho_9_2()` | Continues the L2 halo branch to its 9:2 lunar-synodic period. |
-| `orbit_shooting(...)` | General nonlinear shooting interface. |
+| `orbit_shooting(dynamics!, state_guess, P)` | Corrects a symmetric orbit at a fixed period. |
+| `solve_shooting_residual(residual!, initial_guess, parameters)` | Solves custom nonlinear shooting equations. |
+| `compute_manifold(orbit)` / `compute_manifold(x0, P)` | Computes stable or unstable manifold trajectories, stored in `Manifold`. |
+| `lines!(ax, manifold)` | Plots a `Manifold` in place on a Makie `Axis` or `Axis3`. |
 | `compute_jacobi` | Computes the CR3BP Jacobi constant. |
 | `cb_enter` / `cb_escape` | Detects inward/outward crossings of the P2 sphere. |
 | `cb_apse_p1` / `cb_apse_p2` | Detects perigee/apogee or perilune/apolune events. |

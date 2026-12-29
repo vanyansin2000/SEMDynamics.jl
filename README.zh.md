@@ -8,18 +8,22 @@
 
 `SEMDynamics.jl` 是一个用于地月受限多体问题数值轨迹分析的 Julia 包。它提供圆型受限三体问题
 （CR3BP）和地月双圆受限四体问题（BCR4BP）的运动方程，以及状态转移矩阵传播、事件回调、
-坐标变换、轨迹绘图，以及平面远距逆行轨道（DRO）和空间 Halo 轨道的微分修正功能。
+坐标变换、轨迹绘图，以及平面远距逆行轨道（DRO）和空间 Halo 轨道的微分修正与稳定／不稳定流形计算。
 
 除非另有说明，状态均以无量纲旋转坐标系表示，时间和周期也均为无量纲量。
 
 ## 安装
 
-本包已经注册到 Julia General Registry，可直接安装：
+本仓库的 0.2.1 包含泰勒传播和流形接口。要在相邻的 Julia 项目使用这个版本，
+请从包含该版本的本地 Git 仓库安装，固定到当前提交。
 
 ```julia
 using Pkg
-Pkg.add("SEMDynamics")
+rev = readchomp(`git -C ../SEMDynamics.jl rev-parse HEAD`)
+Pkg.add(url="../SEMDynamics.jl", rev=rev)
 ```
+
+`Pkg.add("SEMDynamics")` 会选择 General 中的已注册版本。
 
 SEMDynamics 要求 Julia 1.12 或更高版本。
 
@@ -97,8 +101,17 @@ nrho = generate_nrho_9_2()
 Halo 与 DRO 使用相同的 `[x, z, vy]` 未知量和 `[y, vx, vz] = 0` 半周期条件，
 默认打靶容差均为 `1e-10`。Halo 的默认周期延拓步长为 `0.005`。
 
-底层接口 `orbit_shooting(dynamics, state_guess, P)` 接受完整六维初值；通用重载
-`orbit_shooting(residual!, initial_guess, parameters)` 仍可用于自定义修正。
+`orbit_shooting(dynamics!, state_guess, P)` 在固定周期 `P` 下修正对称面上的六维
+初值，支持自定义动力学。自定义打靶方程使用
+`solve_shooting_residual(residual!, initial_guess, parameters)`，可将标量等参数原样传给残差函数。
+
+```julia
+residual!(r, u, target) = (r[1] = u[1] - target)
+corrected = solve_shooting_residual(residual!, [0.0], 2.0)  # [2.0]
+```
+
+参数类型不属于 `Real` 时，旧调用 `orbit_shooting(residual!, initial_guess, parameters)`
+仍然可用。`orbit_shooting` 的第三个位置参数为实数时，始终表示轨道周期。
 
 ### 检测事件
 
@@ -144,6 +157,41 @@ plotPO!(axis, orbit; color=:crimson, linewidth=2)
 display(figure)
 ```
 
+### 计算与绘制不变流形
+
+`compute_manifold` 返回 `Manifold`，其中 `manifold.trajectories` 保存各条轨迹的
+稠密 ODE 解。计算时将单周期 STM 的实双曲特征方向沿轨道输运，在各采样相位施加
+小扰动，再将稳定分支反向传播、不稳定分支正向传播。
+
+```julia
+using SEMDynamics, CairoMakie
+
+orbit = generate_halo(branch=:northern, lp=:L1)
+unstable = compute_manifold(orbit; kind=:unstable, n=30, duration=5.0)
+stable = compute_manifold(orbit; kind=:stable, n=30, duration=5.0)
+# 已修正的四维或六维初值向量需同时提供完整轨道周期
+from_state = compute_manifold(orbit.x0, orbit.P; n=10, duration=1.0)
+
+figure = Figure()
+ax = Axis3(figure[1, 1])
+plotPO!(ax, orbit; color=:black)
+lines!(ax, unstable; color=:crimson)
+lines!(ax, stable; color=:royalblue)
+display(figure)
+```
+
+`branch=:both` 在 `n` 个相位的两侧各生成一条轨迹，设为 `:positive` 或 `:negative`
+可仅计算一侧。`ε=1e-6` 指定完整无量纲状态空间中的扰动范数；种子采用一阶局部
+近似，可减小 `ε` 检查敏感性。若有多个实双曲方向，仅计算最强的稳定或不稳定方向。
+不存在所需实双曲方向时抛出 `ArgumentError`。`eigen_tol=1e-4` 排除单位圆附近的乘子，
+包括中性乘子的数值分裂；研究弱双曲性时可调整该阈值。向量输入应已在周期 `P` 后闭合，
+本接口不自动打靶修正。自定义 `dynamics` 必须支持带 STM 的扩展状态。
+
+`lines!` 在 `Axis` 上绘制 x-y 投影，在 `Axis3` 上绘制 x-y-z（平面状态取 z=0），
+轨迹间使用 `NaN` 分隔。绘图属性传给 Makie，`samples=1000` 控制每条轨迹的采样点数。
+积分容差默认均为 `1e-12`。`cb` 仅用于流形轨迹，callback 主动终止时保留截断轨迹，
+求解失败则抛出 `ODESolveFailedError`。
+
 ## 状态约定
 
 | 模型 | 状态 | 带 STM 的状态 |
@@ -164,7 +212,10 @@ Jacobi 常数。
 | `generate_DRO(P=...)` | 生成经过微分修正的平面 CR3BP DRO。 |
 | `generate_halo(branch=..., lp=...)` | 生成北族或南族的 L1/L2 CR3BP Halo 轨道。 |
 | `generate_nrho_9_2()` | 将 L2 Halo 分支延拓至 9:2 月球会合共振周期。 |
-| `orbit_shooting(...)` | 通用非线性打靶接口。 |
+| `orbit_shooting(dynamics!, state_guess, P)` | 在固定周期下修正对称轨道初值。 |
+| `solve_shooting_residual(residual!, initial_guess, parameters)` | 求解自定义非线性打靶方程。 |
+| `compute_manifold(orbit)` / `compute_manifold(x0, P)` | 计算稳定或不稳定流形轨迹，以 `Manifold` 保存。 |
+| `lines!(ax, manifold)` | 在 Makie `Axis` 或 `Axis3` 上原位绘制流形。 |
 | `compute_jacobi` | 计算 CR3BP Jacobi 常数。 |
 | `cb_enter` / `cb_escape` | 检测向内/向外穿越第二主天体作用球。 |
 | `cb_apse_p1` / `cb_apse_p2` | 检测近地点/远地点或近月点/远月点。 |
